@@ -26,6 +26,7 @@ class WorktreeTests(unittest.TestCase):
         self.tasks = self.root / "tasks with spaces"
         self.repos.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.env.pop("WT_NOTES_REPO", None)
         self.env.update(
             WT_REPOS_ROOT=str(self.repos), WT_TASKS_ROOT=str(self.tasks),
             GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -94,6 +95,95 @@ class WorktreeTests(unittest.TestCase):
         self.assertIn("## first", self.wt("status", "first").stdout)
         self.assertEqual(self.git(api, "branch", "--show-current"), "original")
         self.assertEqual(self.git(api, "status", "--porcelain"), before)
+
+    def test_notes_opt_in_and_safe_removal_with_changed_config(self):
+        notes = (self.repos / "front end").rename(self.root / "personal notes")
+        env = dict(self.env, WT_NOTES_REPO=str(notes))
+        workspace = self.tasks / "linked"
+        link = workspace / "notes"
+        self.wt("create", "linked", "api", env=env)
+        self.assertFalse(manager.exists(link))  # Setting the path alone changes nothing.
+        self.assertEqual((workspace / manager.MARKER).read_text(), manager.VERSION + "\n")
+        self.wt("create", "linked", "api", "--with-notes", env=env)
+        self.assertEqual(link.readlink(), notes)
+        self.assertIn("context already included", self.wt("create", "linked", "api", "--with-notes", env=env).stdout)
+        self.wt("add", "linked", "auth")  # No notes configuration required for later operations.
+        (link / "shared draft").write_text("keep me\n")
+        for output in (self.wt("list").stdout, self.wt("status", "linked").stdout):
+            self.assertIn(f"context -> {notes}", output)
+            self.assertNotIn("shared draft", output)
+        changed = dict(self.env, WT_NOTES_REPO=str(self.repos / "auth"))
+        self.wt("create", "linked", "api", "--with-notes", env=changed, ok=False)
+        dirty = workspace / "api/untracked"
+        dirty.touch()
+        self.wt("remove", "linked", env=changed, ok=False)
+        self.assertEqual(link.readlink(), notes)
+        dirty.unlink()
+        self.wt("remove", "linked", env=changed)
+        self.assertFalse(workspace.exists())
+        self.assertEqual((notes / "shared draft").read_text(), "keep me\n")
+        self.assertEqual(self.git(notes, "branch", "--show-current"), "main")
+
+    def test_notes_preflight_prevents_mutations_and_only_reserves_name_when_linked(self):
+        notes = self.init_repo("notes", "main")
+        for value in (None, "relative", str(self.root / "missing"), str(notes / "tracked"), str(self.repos)):
+            with self.subTest(value=value):
+                env = self.env if value is None else dict(self.env, WT_NOTES_REPO=value)
+                result = self.wt("create", "invalid", "api", "--with-notes", env=env, ok=False)
+                self.assertIn("WT_NOTES_REPO", result.stderr)
+                self.assertFalse(self.tasks.exists())
+        env = dict(self.env, WT_NOTES_REPO=str(notes))
+        self.wt("create", "collision", "api", "notes", "--with-notes", env=env, ok=False)
+        self.assertFalse(self.tasks.exists())
+        self.wt("create", "ordinary", "notes", env=dict(self.env, WT_NOTES_REPO="unused"))
+        self.assert_worktree("ordinary", "notes")
+        self.wt("remove", "ordinary")
+
+    def test_notes_does_not_adopt_unmanaged_files_directories_or_links(self):
+        target = self.repos / "front end"
+        env = dict(self.env, WT_NOTES_REPO=str(target))
+        self.wt("create", "collision", "auth")
+        workspace = self.tasks / "collision"
+        link = workspace / "notes"
+        for kind in ("file", "directory", "matching symlink", "dangling symlink"):
+            with self.subTest(kind=kind):
+                if kind == "file":
+                    link.write_text("keep me\n")
+                elif kind == "directory":
+                    link.mkdir()
+                else:
+                    link.symlink_to(target if kind == "matching symlink" else self.root / "missing")
+                self.wt("create", "collision", "api", "--with-notes", env=env, ok=False)
+                self.assertFalse((workspace / "api").exists())
+                self.wt("remove", "collision", env=env, ok=False)
+                self.assert_worktree("collision", "auth")
+                if kind == "directory":
+                    link.rmdir()
+                else:
+                    link.unlink()
+
+    def test_replaced_notes_link_blocks_removal_but_matching_dangling_link_is_safe(self):
+        target = self.repos / "front end"
+        self.wt("create", "linked", "api", "--with-notes", env=dict(self.env, WT_NOTES_REPO=str(target)))
+        link = self.tasks / "linked/notes"
+        link.unlink()
+        link.symlink_to(self.repos / "auth")
+        self.wt("status", "linked", ok=False)
+        self.wt("remove", "linked", env=dict(self.env, WT_NOTES_REPO=str(self.repos / "auth")), ok=False)
+        self.assertEqual(link.readlink(), self.repos / "auth")
+        self.assert_worktree("linked", "api")
+        link.unlink()
+        # Even a clean registered worktree is unexpected in place of the context link.
+        self.git(self.repos / "auth", "worktree", "add", "-qb", "replacement", link)
+        self.wt("remove", "linked", ok=False)
+        self.assert_worktree("linked", "notes", branch="replacement")
+        self.assert_worktree("linked", "api")
+        self.git(self.repos / "auth", "worktree", "remove", link)
+        link.symlink_to(target)
+        moved = target.rename(self.root / "moved notes")
+        self.wt("remove", "linked")
+        self.assertFalse(link.parent.exists())
+        self.assertEqual((moved / "tracked").read_text(), "initial\n")
 
     def checkout_remote(self, name="api", remote="origin"):
         upstream = self.init_repo("upstream", "main")
@@ -168,7 +258,10 @@ class WorktreeTests(unittest.TestCase):
         upstream, commit = self.checkout_remote()
         auth = self.repos / "auth"
         self.git(auth, "remote", "add", "origin", auth)  # No PR branch on this remote.
-        result = self.wt("checkout", "feature/pr-fix", "auth", "api", ok=False)
+        notes = self.repos / "front end"
+        result = self.wt("checkout", "feature/pr-fix", "auth", "api", "--with-notes",
+                         env=dict(self.env, WT_NOTES_REPO=str(notes)), ok=False)
+        self.assertEqual((self.tasks / "feature-pr-fix/notes").readlink(), notes)
         self.assertIn("FAIL auth", result.stderr)
         self.assertIn("successful worktrees and branches were kept", result.stderr)
         self.assert_worktree("feature-pr-fix", "api", branch="feature/pr-fix")
@@ -185,7 +278,8 @@ class WorktreeTests(unittest.TestCase):
         upstream, _ = self.checkout_remote()
         self.git(api, "fetch", "origin", "feature/pr-fix")
         self.git(upstream, "branch", "-D", "feature/pr-fix")
-        self.wt("checkout", "feature/pr-fix", "api", ok=False)
+        self.wt("checkout", "feature/pr-fix", "api", "--with-notes",
+                env=dict(self.env, WT_NOTES_REPO=str(self.repos / "front end")), ok=False)
         self.assertFalse(self.tasks.exists())
         self.run_command(["git", "-C", api, "show-ref", "--verify",
                           "refs/heads/feature/pr-fix"], ok=False)
@@ -537,6 +631,14 @@ class WorktreeTests(unittest.TestCase):
     def test_mise_includes_argument_forwarding_interactive_io_and_errors(self):
         self.run_command(["mise", "run", "wt:create", "via-mise", "api", "front end"])
         self.assert_worktree("via-mise", "front end")
+        # Exercise flag forwarding without relying on the machine's configured notes checkout.
+        config_dir = self.root / "mise-config"
+        config_dir.mkdir()
+        (config_dir / "config.toml").write_text(f'[task_config]\nincludes = ["{ROOT / "tasks.toml"}"]\n')
+        notes = self.repos / "auth"
+        env = dict(self.env, MISE_CONFIG_DIR=str(config_dir), WT_NOTES_REPO=str(notes))
+        self.run_command(["mise", "run", "wt:create", "via-mise", "api", "--with-notes"], env=env)
+        self.assertEqual((self.tasks / "via-mise/notes").readlink(), notes)
         self.run_command(["mise", "run", "wt:create", "../unsafe", "api"], ok=False)
         self.run_command(["mise", "run", "wt:add", "via-mise"], input="2\n")
         self.assert_worktree("via-mise", "auth")

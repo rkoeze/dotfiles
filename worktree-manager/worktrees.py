@@ -2,14 +2,17 @@
 """A thin, standard-library-only orchestrator for native Git worktrees."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 MARKER = ".wt-workspace"
-# Keep the Bash version's marker so existing workspaces require no migration.
+NOTES = "notes"
+# A version-only marker is still valid; linked workspaces add one JSON record.
 VERSION = "mise-worktree-workspace-v1"
 
 
@@ -38,16 +41,33 @@ def git(repo, *args, check=True):
 
 
 def exists(path):
-    return path.exists() or path.is_symlink()
+    return path.is_symlink() or path.exists()
+
+
+def read_marker(path):
+    """Return the recorded notes target (or None); reject unmanaged workspaces."""
+    marker = path / MARKER
+    if not path.is_symlink() and path.is_dir() and not marker.is_symlink() and marker.is_file():
+        try:
+            version, _, extra = marker.read_text(encoding="utf-8").rstrip("\n").partition("\n")
+            if version == VERSION:
+                if not extra:
+                    return None
+                data = json.loads(extra)
+                if isinstance(data, dict) and data.keys() == {NOTES}:
+                    target = data[NOTES]
+                    if isinstance(target, str) and "\0" not in target and Path(target).is_absolute():
+                        return target
+        except (OSError, ValueError):
+            pass
+    raise WorkspaceError(f"Not a managed task workspace: {path} (will not overwrite or remove it).")
 
 
 def managed(path):
-    marker = path / MARKER
-    if path.is_symlink() or not path.is_dir() or marker.is_symlink() or not marker.is_file():
-        return False
     try:
-        return marker.read_text(encoding="utf-8").rstrip("\n") == VERSION
-    except (OSError, UnicodeError):
+        read_marker(path)
+        return True
+    except WorkspaceError:
         return False
 
 
@@ -175,6 +195,56 @@ def ensure_workspace(workspace):
             stream.write(VERSION + "\n")
 
 
+def matches_notes_link(link, target):
+    # Compare the link itself, even if its target has moved. Never traverse it.
+    return link.is_symlink() and os.readlink(link) == target
+
+
+def prepare_notes(workspace, selected, requested, recorded):
+    """Preflight before any fetch or workspace mutation; return a target only if a link is needed."""
+    if (requested or recorded is not None) and any(name.casefold() == NOTES for name in selected):
+        raise WorkspaceError("Cannot use notes as both a repository worktree and a context link.")
+    if not requested:
+        return None
+    value = os.environ.get("WT_NOTES_REPO")
+    if not value or not Path(value).is_absolute():
+        raise WorkspaceError("--with-notes requires WT_NOTES_REPO to be an absolute path to a local Git checkout.")
+    target = Path(value).resolve()
+    top = git(target, "rev-parse", "--show-toplevel", check=False)
+    if top.returncode or top.stdout.removesuffix("\n") != str(target):
+        raise WorkspaceError(f"WT_NOTES_REPO is not the root of a local Git checkout: {target}")
+    if target == workspace or workspace in target.parents:
+        raise WorkspaceError("WT_NOTES_REPO must be outside this task workspace.")
+    link = workspace / NOTES
+    if recorded is not None and recorded != str(target):
+        raise WorkspaceError(f"{workspace} already records notes at {recorded}; will not retarget it.")
+    if exists(link):
+        if recorded is not None and matches_notes_link(link, recorded):
+            print(f"= {link} -> {recorded} (context already included)")
+            return None
+        raise WorkspaceError(f"Notes destination already exists: {link} (will not overwrite it).")
+    return str(target)
+
+
+def link_notes(workspace, target):
+    link = workspace / NOTES
+    # Install the extended marker atomically, only after exclusive symlink creation succeeds.
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=workspace, delete=False)
+    try:
+        with tmp:
+            tmp.write(f"{VERSION}\n{json.dumps({NOTES: target})}\n")
+        link.symlink_to(target, target_is_directory=True)
+        try:
+            os.replace(tmp.name, workspace / MARKER)
+        except OSError:
+            if matches_notes_link(link, target):
+                link.unlink()
+            raise
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    print(f"Linked context: {link} -> {target}")
+
+
 def checkout(workspace, repo_root, name, branch, remote):
     """Fetch one remote branch without updating existing local branches or worktrees."""
     repo, path = repo_root / name, workspace / name
@@ -222,7 +292,7 @@ def checkout_members(workspace, repo_root, selected, branch, remote):
     if failures:
         print(f"{failures} repositories failed; successful worktrees and branches were kept. "
               "Resolve the errors and retry wt:checkout with the same branch and failed repositories.", file=sys.stderr)
-    return int(bool(failures))
+    return failures
 
 
 def create_members(workspace, repo_root, selected, branch):
@@ -256,29 +326,45 @@ def create_members(workspace, repo_root, selected, branch):
     if failures:
         print(f"{failures} repositories failed; successful worktrees and branches were kept. "
               "Inspect failed destinations before retrying with wt:add.", file=sys.stderr)
-    return int(bool(failures))
+    return failures
 
 
 def list_workspaces(tasks_root):
     count = 0
     if tasks_root.is_dir():
         for workspace in sorted(tasks_root.iterdir(), key=lambda p: p.name):
-            if managed(workspace):
-                print(workspace.name)
-                for path in entries(workspace):
+            try:
+                target = read_marker(workspace)
+            except WorkspaceError:
+                continue
+            print(workspace.name)
+            for path in entries(workspace):
+                if target is not None and path.name == NOTES:
+                    suffix = f" [context -> {target}]" if matches_notes_link(path, target) else " [unexpected notes entry]"
+                else:
                     suffix = "" if member(path) else " [unrecognized entry]"
-                    print(f"  {path.name}{suffix}")
-                count += 1
+                print(f"  {path.name}{suffix}")
+            count += 1
     if not count:
         print(f"No task workspaces in {tasks_root}")
     return 0
 
 
 def status(workspace):
+    target = read_marker(workspace)
     result = 0
-    for path in entries(workspace):
+    paths = entries(workspace)
+    if target is not None and workspace / NOTES not in paths:
+        print(f"Missing notes link: {workspace / NOTES} -> {target}", file=sys.stderr)
+        result = 1
+    for path in paths:
         print(f"\n== {path.name} ==")
         try:
+            if target is not None and path.name == NOTES:
+                if not matches_notes_link(path, target):
+                    raise WorkspaceError(f"Expected a notes symlink to {target}.")
+                print(f"context -> {target}")
+                continue
             if not member(path):
                 raise WorkspaceError("Not a registered worktree.")
             print(git(path, "status", "--short", "--branch", "--untracked-files=all",
@@ -290,8 +376,15 @@ def status(workspace):
 
 
 def remove(workspace):
+    target = read_marker(workspace)
     paths = entries(workspace)
     unsafe = False
+    link = workspace / NOTES
+    unlink_notes = target is not None and exists(link)
+    if unlink_notes:
+        if link not in paths or not matches_notes_link(link, target):
+            raise WorkspaceError(f"UNSAFE {link}: expected a notes symlink to {target}. Nothing removed.")
+        paths.remove(link)  # Never pass the context entry to Git.
     # Preflight ALL worktrees before removing ANY. Protect ignored .env/build files too.
     for path in paths:
         try:
@@ -321,6 +414,10 @@ def remove(workspace):
             failures = True
     if failures:
         return 1
+    if unlink_notes:
+        if not matches_notes_link(link, target):
+            raise WorkspaceError(f"Notes link changed; keeping workspace metadata: {link}")
+        link.unlink()
     if entries(workspace):
         raise WorkspaceError("Workspace has unexpected files; keeping directory and metadata.")
     marker = workspace / MARKER
@@ -340,15 +437,19 @@ def remove(workspace):
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     commands = cli.add_subparsers(dest="command", required=True)
+    notes_flag = dict(action="store_true", help="link WT_NOTES_REPO at <workspace>/notes (default: off)")
     for name in ("create", "add", "status", "remove"):
         command = commands.add_parser(name)
         command.add_argument("task")
+        if name == "create":
+            command.add_argument("--with-notes", **notes_flag)
         if name in ("create", "add"):
             command.add_argument("repos", nargs="*", help="repository names; omit for a numbered menu")
     command = commands.add_parser("checkout", help="fetch an existing remote branch into a new task worktree")
     command.add_argument("branch", help="remote branch name (without origin/); folder replaces / with -")
     command.add_argument("repos", nargs="*", help="repository names; omit for a numbered menu")
     command.add_argument("--remote", default="origin", help="configured remote name (default: origin)")
+    command.add_argument("--with-notes", **notes_flag)
     commands.add_parser("list")
     return cli
 
@@ -372,19 +473,22 @@ def main(argv=None):
                        "--branch", args.task, check=False).returncode):
             raise WorkspaceError(f"Unsafe task name: {args.task} (use a single letter/digit/dot/underscore/hyphen name valid as a Git branch).")
         workspace = tasks_root / args.task
-        if args.command not in ("create", "checkout") or exists(workspace):
-            if not managed(workspace):
-                raise WorkspaceError(f"Not a managed task workspace: {workspace} (will not overwrite or remove it).")
-        if args.command in ("create", "add", "checkout"):
-            validate_roots(repo_root, tasks_root)
-            selected = select_repos(discover(repo_root), args.repos)
-            if args.command == "checkout":
-                return checkout_members(workspace, repo_root, selected, args.branch, args.remote)
-            ensure_workspace(workspace)
-            return create_members(workspace, repo_root, selected, args.task)
         if args.command == "status":
             return status(workspace)
-        return remove(workspace)
+        if args.command == "remove":
+            return remove(workspace)
+        recorded = read_marker(workspace) if args.command == "add" or exists(workspace) else None
+        validate_roots(repo_root, tasks_root)
+        selected = select_repos(discover(repo_root), args.repos)
+        target = prepare_notes(workspace, selected, getattr(args, "with_notes", False), recorded)
+        if args.command == "checkout":
+            failures = checkout_members(workspace, repo_root, selected, args.branch, args.remote)
+        else:
+            ensure_workspace(workspace)
+            failures = create_members(workspace, repo_root, selected, args.task)
+        if target is not None and failures < len(selected):
+            link_notes(workspace, target)
+        return int(bool(failures))
     except (WorkspaceError, OSError, RuntimeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

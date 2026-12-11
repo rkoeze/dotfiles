@@ -2,6 +2,10 @@
 experimental = true
 minimum_release_age = "0s"
 
+[env]
+# Machine default; allow an explicit shell override.
+WT_NOTES_REPO = "{{ env.WT_NOTES_REPO | default(value=env.HOME ~ '/notes') }}"
+
 [task_config]
 includes = ["~/.config/mise/tasks", "~/worktree-manager/tasks.toml"]
 

@@ -50,7 +50,7 @@ Use `wt:checkout` for reviewing existing work instead of starting from the defau
 branch with `wt:create`:
 
 ```bash
-mise run wt:checkout <branch> [repos...] [--remote <name>]
+mise run wt:checkout <branch> [repos...] [--remote <name>] [--with-notes]
 
 # Numbered repository picker, just like wt:create
 mise run wt:checkout feature/fix-login
@@ -110,8 +110,9 @@ existing remote branch, especially when the branch name contains slashes.
 | --- | --- |
 | `WT_REPOS_ROOT` | `$HOME/Development` |
 | `WT_TASKS_ROOT` | `$HOME/Development/tasks` |
+| `WT_NOTES_REPO` | Unset; only used with `--with-notes` |
 
-Both must be absolute paths. The tasks root must be outside Git repositories
+Configured paths must be absolute. The tasks root must be outside Git repositories
 and different from the repository root. Root directories may contain spaces.
 The two settings are independent; changing the repository root does not change
 the default tasks root. Use the same settings across commands.
@@ -130,12 +131,33 @@ or add them to the `[env]` section of your Mise configuration:
 [env]
 WT_REPOS_ROOT = "{{env.HOME}}/code/repos"
 WT_TASKS_ROOT = "{{env.HOME}}/code/tasks"
+# Machine default; allow an explicit shell override.
+WT_NOTES_REPO = "{{ env.WT_NOTES_REPO | default(value=env.HOME ~ '/notes') }}"
 ```
 
 Task names must start with an ASCII letter or digit and otherwise contain only
 letters, digits, `.`, `_`, or `-`. They must also be valid Git branch names:
 no slashes, `..`, trailing dots, `.lock` suffixes, or the reserved name `HEAD`.
 Example: `AD1-1234-add-sso`.
+
+## Optional notes context
+
+Set `WT_NOTES_REPO` to the root of your local notes checkout on each machine.
+Setting the path alone never includes notes. Opt in per workspace:
+
+```bash
+mise run wt:create add-sso dlx-ui --with-notes
+mise run wt:checkout feature/fix-login dlx-server --with-notes
+```
+
+With `/create-worktree`, just say **“include my notes”**. The manager adds
+`<workspace>/notes` as a symlink, not a worktree: edits there change your shared
+notes checkout. You can rerun the same create/checkout command with the flag to
+link notes to an existing workspace. An existing matching managed link is reused;
+an unrelated `notes` entry or a selected worktree named `notes` is never replaced.
+`wt:list` and `wt:status` label the link as context. `wt:remove` unlinks only the
+recorded link, without checking or touching the target, even if you have changed
+or unset `WT_NOTES_REPO` since creation.
 
 ## Branch behavior
 
@@ -186,7 +208,8 @@ workspace operations during removal.
 The `.wt-workspace` marker distinguishes managed folders from unrelated data.
 Existing unmarked task folders, symlinked workspaces, and conflicting destinations
 are not overwritten or deleted. Keep notes or other workspace-level files safe:
-extra entries at the task root block removal rather than being silently erased.
+unrecognized entries at the task root (including arbitrary symlinks) block removal
+rather than being silently erased.
 
 If creation or addition partially fails, successful worktrees and branches remain
 available. Output lists successes, failures, and the resulting workspace; the
@@ -215,8 +238,8 @@ All manager files live together:
 
 `worktrees.py` handles command dispatch with `argparse`, filesystem paths with
 `pathlib`, and native Git commands with `subprocess` (no shell interpolation).
-The existing `.wt-workspace` marker format is unchanged, so workspaces created
-by the earlier Bash implementation remain usable without migration.
+Workspaces without notes retain the original `.wt-workspace` marker, so existing
+workspaces need no migration. Opting in adds the notes target to the marker.
 `tasks.toml` defines the six `wt:*` commands and delegates to that script.
 There are no separate launcher scripts under Mise's task directory.
 
