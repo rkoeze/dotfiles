@@ -6,6 +6,9 @@ minimum_release_age = "0s"
 # Machine default; allow an explicit shell override.
 WT_NOTES_REPO = "{{ env.WT_NOTES_REPO | default(value=env.HOME ~ '/notes') }}"
 
+# Run `mise dev-pi:update` after changing this branch.
+DEV_PI_BRANCH = "skip-unused-image-encodings"
+
 [task_config]
 includes = ["~/.config/mise/tasks", "~/worktree-manager/tasks.toml"]
 
@@ -33,3 +36,31 @@ run = "exec pi"
 description = "Update Pi to the latest version"
 raw = true
 run = "mise upgrade --global 'npm:@earendil-works/pi-coding-agent'"
+
+[tasks.dev-pi]
+description = "Run development version of Pi"
+tools.node = "22"
+dir = "{{cwd}}"
+raw = true
+raw_args = true
+quiet = true
+run = 'exec "$HOME/Development/dev-pi/pi-test.sh"'
+
+[tasks."dev-pi:update"]
+description = "Update the configured Pi branch, dependencies and model data"
+tools.node = "22"
+dir = "{{env.HOME}}/Development/dev-pi"
+raw = true
+run = '''
+set -eu
+git check-ref-format --branch "$DEV_PI_BRANCH" >/dev/null
+if [ -n "$(git status --porcelain)" ]; then
+  echo "Cannot update: $PWD has uncommitted changes." >&2
+  exit 1
+fi
+git fetch origin "refs/heads/$DEV_PI_BRANCH"
+git switch -- "$DEV_PI_BRANCH"
+git merge --ff-only FETCH_HEAD
+npm ci --ignore-scripts
+npm run --if-present hydrate:model-data
+'''
