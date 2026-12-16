@@ -50,7 +50,7 @@ Use `wt:checkout` for reviewing existing work instead of starting from the defau
 branch with `wt:create`:
 
 ```bash
-mise run wt:checkout <branch> [repos...] [--remote <name>] [--with-notes]
+mise run wt:checkout <branch> [repos...] [--remote <name>] [--task <folder>] [--with-notes]
 
 # Numbered repository picker, just like wt:create
 mise run wt:checkout feature/fix-login
@@ -67,11 +67,21 @@ mise run wt:remove feature-fix-login
 ```
 
 The command fetches the same named branch in each selected repository from
-`origin` by default. **Only the workspace folder replaces `/` with `-`**:
-`feature/fix-login` stays the Git branch name, while its workspace folder is
-`feature-fix-login`. There is no separate task-name argument or `--task` flag.
-Supply the branch name without `origin/`; PR URLs, hashes, tags, and refspecs are
-not inputs. The derived folder must satisfy the task-name rules below.
+`origin` by default. Supply the branch name without `origin/`; PR URLs, hashes,
+tags, and refspecs are not inputs.
+
+By default, `feature/fix-login` becomes the folder `feature-fix-login`.
+Use `--task <folder>` (alias `--folder`) to choose a different folder under
+`WT_TASKS_ROOT` without changing the Git branch. Both custom and derived folders
+must satisfy the task-name rules below. Use the folder name for other commands:
+
+```bash
+# dlx-server stays on feature/sso inside the sso-review workspace
+mise run wt:checkout feature/sso dlx-server --task sso-review
+# dlx-ui uses a local sso-review branch based on its default if new
+mise run wt:add sso-review dlx-ui
+mise run wt:status sso-review
+```
 
 - Omit repositories for a numbered picker, or supply one or more names.
   Missing branches are reported per repository, never replaced with default
@@ -79,8 +89,9 @@ not inputs. The derived folder must satisfy the task-name rules below.
   the command exits nonzero if any repository fails.
 - Can add repositories to an existing managed workspace. Existing members on
   the requested branch are skipped without fetching, resetting, or switching.
-  If the workspace contains a different branch (including a slash-to-hyphen
-  naming collision), checkout refuses to reuse it.
+  Checkout refuses to reuse a workspace containing a different branch, even
+  with `--task`. Finish all checkouts before using `wt:add` for repos that will
+  use a different local branch.
 - Refuses an existing local branch outside the destination worktree, reporting
   its path if checked out elsewhere. It never resets that branch or overwrites
   conflicting destinations.
@@ -92,17 +103,17 @@ not inputs. The derived folder must satisfy the task-name rules below.
 - A failed fetch creates no worktree or local branch for that repository, and
   never falls back to a stale ref. If every fetch fails, no workspace is created.
   For partial failures, resolve the errors and rerun `wt:checkout` with the same
-  branch and failed repositories (or use the picker again).
+  branch, remote and `--task` (if supplied) for the failed repositories.
 - If worktree creation fails after fetching, inspect any retained workspace and
   branch before retrying. Empty managed workspaces can be removed with
   `wt:remove`; branches are always preserved. After removing a workspace, the
   preserved local branches will cause a fresh checkout to refuse rather than
   silently reset them.
 
-Use the flattened folder name with `wt:status` and `wt:remove`.
-`wt:add` still uses the folder name as its local branch and starts from defaults
-when that branch does not exist; use `wt:checkout` to add repositories on the same
-existing remote branch, especially when the branch name contains slashes.
+Use the workspace folder name with `wt:status` and `wt:remove`.
+To add repositories on the same remote branch, repeat `wt:checkout` with the
+same folder. `wt:add` instead uses the folder name as its local branch and
+starts from the default base when that branch does not exist.
 
 ## Configuration
 
@@ -279,5 +290,5 @@ partial failures, invalid inputs, destination protection, and safe removal.
 Checkout coverage includes exact remote branch commits, custom remotes, nested
 branch names, original checkout/ref preservation, conflicts, stale-fetch failure,
 existing workspace additions, picker/multiple-repository selection, slash-to-hyphen
-folder mapping and collisions, partial-failure retries, recovery, and real Mise
+folder mapping, custom folders and collisions, partial-failure retries, recovery, and real Mise
 argument forwarding and interactive input.

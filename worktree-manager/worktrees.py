@@ -291,7 +291,7 @@ def checkout_members(workspace, repo_root, selected, branch, remote):
     print(f"\nWorkspace: {workspace}" if exists(workspace) else f"\nWorkspace not created: {workspace}")
     if failures:
         print(f"{failures} repositories failed; successful worktrees and branches were kept. "
-              "Resolve the errors and retry wt:checkout with the same branch and failed repositories.", file=sys.stderr)
+              "Retry wt:checkout for the failed repositories with the same branch, remote and folder.", file=sys.stderr)
     return failures
 
 
@@ -446,9 +446,11 @@ def parser():
         if name in ("create", "add"):
             command.add_argument("repos", nargs="*", help="repository names; omit for a numbered menu")
     command = commands.add_parser("checkout", help="fetch an existing remote branch into a new task worktree")
-    command.add_argument("branch", help="remote branch name (without origin/); folder replaces / with -")
+    command.add_argument("branch", help="remote branch name (without origin/)")
     command.add_argument("repos", nargs="*", help="repository names; omit for a numbered menu")
     command.add_argument("--remote", default="origin", help="configured remote name (default: origin)")
+    command.add_argument("--task", "--folder", metavar="NAME",
+                         help="workspace folder only (default: branch name with / replaced by -)")
     command.add_argument("--with-notes", **notes_flag)
     commands.add_parser("list")
     return cli
@@ -465,9 +467,11 @@ def main(argv=None):
         if args.command == "list":
             return list_workspaces(tasks_root)
         if args.command == "checkout":
-            if args.branch.startswith("-") or git(repo_root, "check-ref-format", f"refs/heads/{args.branch}", check=False).returncode:
+            if (args.branch == "HEAD" or args.branch.startswith("-")
+                    or git(repo_root, "check-ref-format", f"refs/heads/{args.branch}", check=False).returncode):
                 raise WorkspaceError(f"Invalid remote branch: {args.branch} (supply a branch name, not a refspec).")
-            args.task = args.branch.replace("/", "-")
+            if args.task is None:
+                args.task = args.branch.replace("/", "-")
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.task)
                 or git(repo_root if repo_root.is_dir() else Path.cwd(), "check-ref-format",
                        "--branch", args.task, check=False).returncode):

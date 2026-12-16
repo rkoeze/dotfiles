@@ -226,6 +226,49 @@ class WorktreeTests(unittest.TestCase):
         self.wt("checkout", "feature/pr-fix", "api", ok=False)
         self.assertFalse((self.tasks / "feature-pr-fix").exists())
 
+    def test_checkout_custom_folder_keeps_branch_and_supports_workspace_commands(self):
+        _, commit = self.checkout_remote(remote="upstream")
+        notes = self.repos / "front end"
+        env = dict(self.env, WT_NOTES_REPO=str(notes))
+        args = ("checkout", "feature/pr-fix", "api", "--remote", "upstream", "--task", "review", "--with-notes")
+        self.wt(*args, env=env)
+        path = self.assert_worktree("review", "api", branch="feature/pr-fix")
+        self.assertEqual(self.git(path, "rev-parse", "HEAD"), commit)
+        self.assertEqual(self.git(path, "branch", "--list", "review"), "")
+        self.assertFalse((self.tasks / "feature-pr-fix").exists())
+        self.assertEqual((self.tasks / "review/notes").readlink(), notes)
+        self.assertIn("already included", self.wt(*args, env=env).stdout)
+
+        self.wt("add", "review", "auth")
+        added = self.assert_worktree("review", "auth")
+        self.assertEqual(self.git(added, "rev-parse", "HEAD"), self.git(self.repos / "auth", "rev-parse", "master"))
+        self.assertIn("## feature/pr-fix", self.wt("status", "review").stdout)
+        self.wt("remove", "review")
+        self.assertFalse((self.tasks / "review").exists())
+        self.assertEqual(self.git(self.repos / "api", "rev-parse", "feature/pr-fix"), commit)
+
+    def test_checkout_custom_folder_validates_both_names_before_fetch(self):
+        self.checkout_remote()
+        for folder in ("", "../escape", "/absolute", "nested/path", "bad name", "a..b", "a.lock", "HEAD"):
+            with self.subTest(folder=folder):
+                result = self.wt("checkout", "feature/pr-fix", "api", f"--task={folder}", ok=False)
+                self.assertIn("Unsafe task name", result.stderr)
+        for branch in ("HEAD", "feature/pr-fix:other", "../bad"):
+            with self.subTest(branch=branch):
+                result = self.wt("checkout", branch, "api", "--task", "review", ok=False)
+                self.assertIn("Invalid remote branch", result.stderr)
+        self.assertFalse(self.tasks.exists())
+        self.assertFalse((self.repos / "api/.git/FETCH_HEAD").exists())
+
+    def test_checkout_custom_folder_still_rejects_branch_collisions(self):
+        self.checkout_remote()
+        self.wt("create", "review", "auth")
+        result = self.wt("checkout", "feature/pr-fix", "api", "--folder", "review", ok=False)
+        self.assertIn("different branch", result.stderr)
+        self.assert_worktree("review", "auth")
+        self.assertFalse((self.tasks / "review/api").exists())
+        self.assertFalse((self.repos / "api/.git/FETCH_HEAD").exists())
+
     def test_checkout_custom_remote_and_existing_workspace(self):
         upstream, commit = self.checkout_remote(name="front end", remote="upstream")
         self.git(self.repos / "auth", "remote", "add", "upstream", upstream)
@@ -378,6 +421,9 @@ class WorktreeTests(unittest.TestCase):
         self.run_command(["mise", "run", "wt:checkout", "feature/pr-fix",
                           "--remote", "upstream"], input="1 3\n")
         self.assert_worktree("feature-pr-fix", "api", branch="feature/pr-fix")
+        self.git(self.repos / "auth", "remote", "add", "origin", upstream)
+        self.run_command(["mise", "run", "wt:checkout", "feature/pr-fix", "auth", "--folder", "review"])
+        self.assert_worktree("review", "auth", branch="feature/pr-fix")
 
     def test_interactive_selection_and_add(self):
         result = self.wt("create", "menu", input="1 3 3\n")
